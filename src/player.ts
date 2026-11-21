@@ -46,6 +46,17 @@ namespace P.player {
     }
   }
 
+  /**
+   * An error that indicates that the trampoline returned an unexpected error that does not
+   * imply anything about the project being unshared.
+   */
+  export class TrampolineError extends PlayerError {
+    constructor(public id: string, public status: number) {
+      super(`Error ${status} fetching trampoline metadata for ${id}`);
+      this.name = 'TrampolineError';
+    }
+  }
+
   type ProjectType = 'sb' | 'sb2' | 'sb3';
 
   interface ProjectPlayer {
@@ -273,56 +284,44 @@ namespace P.player {
     private title: string | null = null;
     private token: string | null = null;
     private unshared: boolean = false;
-    private loadCallbacks: Array<(meta: ProjectMeta) => void> = [];
-    private startedLoading: boolean = false;
+    private loadPromise: Promise<ProjectMeta> | null = null;
 
     constructor(private id: string) {
 
     }
 
     load() {
-      if (!this.startedLoading) {
-        this.startedLoading = true;
+      if (!this.loadPromise) {
         const buster = '?rudebuster=' + Math.random();
         const request = new P.io.Request([
           // Some school filters block turbowarp.org, so we'll try a few URLs. Hopefully one will work.
           'https://trampoline.turbowarp.org/api/projects/$id'.replace('$id', this.id) + buster,
           'https://trampoline.turbowarp.xyz/api/projects/$id'.replace('$id', this.id) + buster,
         ]);
-        request
+        this.loadPromise = request
           .setMaxAttempts(1)
           .ignoreErrors()
           .load('json')
+          .catch((err) => {
+            console.error(err);
+            throw new TrampolineError(this.id, request.getStatus());
+          })
           .then((data) => {
             // 404 is returned for unshared projects
             // 400 is returned for requests for invalid project IDs (eg. letters, negatives, way too big)
             if (request.getStatus() === 404 || request.getStatus() === 400) {
               this.unshared = true;
-            } else {
-              if (data.title) {
-                this.title = data.title;
-              }
-              if (data.project_token) {
-                this.token = data.project_token;
-              }
+              return this;
             }
-            for (const callback of this.loadCallbacks) {
-              callback(this);
+            if (!data || !data.project_token) {
+              throw new TrampolineError(this.id, request.getStatus());
             }
-            this.loadCallbacks.length = 0;
-          })
-          .catch((err) => {
-            console.error(err);
-            this.unshared = true;
-            for (const callback of this.loadCallbacks) {
-              callback(this);
-            }
-            this.loadCallbacks.length = 0;
+            this.title = data.title || null;
+            this.token = data.project_token;
+            return this;
           });
       }
-      return new Promise<ProjectMeta>((resolve) => {
-        this.loadCallbacks.push(resolve);
-      })
+      return this.loadPromise;
     }
 
     getTitle() {
@@ -1406,6 +1405,27 @@ namespace P.player {
       return el;
     }
 
+    private handleTrampolineError(error: TrampolineError): HTMLElement {
+      const el = document.createElement('div');
+      if (error.status === 0) {
+        el.textContent = 'Could not fetch project metadata due to network error.';
+      } else {
+        el.textContent = `Could not fetch project metadata due to error ${error.status}.`;
+      }
+
+      const errorLink = this.createBugReportLink(error);
+      this.generatedErrorLink = errorLink;
+      el.appendChild(document.createTextNode(' '));
+      el.appendChild(Object.assign(document.createElement('a'), {
+        textContent: 'Click here',
+        href: errorLink,
+        target: '_blank',
+        rel: 'noopener',
+      }));
+      el.appendChild(document.createTextNode(' to file a bug report.'));
+      return el;
+    }
+
     /**
      * Create an error element indicating this project does not exist.
      */
@@ -1421,6 +1441,8 @@ namespace P.player {
       // Special handling for certain errors to provide a better error message
       if (error instanceof CannotAccessProjectError) {
         el.appendChild(this.handleCannotAccessProjectError(error))
+      } else if (error instanceof TrampolineError) {
+        el.appendChild(this.handleTrampolineError(error));
       } else if (error instanceof ProjectDoesNotExistError) {
         el.appendChild(this.handleDoesNotExistError(error));
       } else {
